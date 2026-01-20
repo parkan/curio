@@ -53,7 +53,7 @@ type PDPService struct {
 	ethClient *ethclient.Client
 	filClient PDPServiceNodeApi
 
-	fetchHandler *FetchHandler
+	pullHandler *PullHandler
 }
 
 type PDPServiceNodeApi interface {
@@ -63,8 +63,8 @@ type PDPServiceNodeApi interface {
 // NewPDPService creates a new instance of PDPService with the provided stores
 func NewPDPService(ctx context.Context, db *harmonydb.DB, stor paths.StashStore, ec *ethclient.Client, fc PDPServiceNodeApi, sn *message.SenderETH) *PDPService {
 	auth := &NullAuth{}
-	fetchStore := NewDBFetchStore(db)
-	fetchValidator := NewEthCallValidator(ec, db)
+	pullStore := NewDBPullStore(db)
+	pullValidator := NewEthCallValidator(ec, db)
 
 	p := &PDPService{
 		Auth:    auth,
@@ -75,7 +75,7 @@ func NewPDPService(ctx context.Context, db *harmonydb.DB, stor paths.StashStore,
 		ethClient: ec,
 		filClient: fc,
 
-		fetchHandler: NewFetchHandler(auth, fetchStore, fetchValidator),
+		pullHandler: NewPullHandler(auth, pullStore, pullValidator),
 	}
 
 	go p.cleanup(ctx)
@@ -151,8 +151,8 @@ func Routes(r *chi.Mux, p *PDPService) {
 	// POST /pdp/piece/uploads/{uploadUUID}
 	r.Post(path.Join(PDPRoutePath, "/piece/uploads/{uploadUUID}"), p.handleFinalizeStreamingUpload)
 
-	// POST /pdp/piece/fetch - Fetch pieces from other SPs
-	r.Post(path.Join(PDPRoutePath, "/piece/fetch"), p.fetchHandler.HandleFetch)
+	// POST /pdp/piece/pull - Pull pieces from other SPs
+	r.Post(path.Join(PDPRoutePath, "/piece/pull"), p.pullHandler.HandlePull)
 }
 
 // Handler functions

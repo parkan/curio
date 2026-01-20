@@ -7,7 +7,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestValidateFetchSourceURL(t *testing.T) {
+func TestValidatePullSourceURL(t *testing.T) {
 	// Valid PieceCIDv2
 	const validCid = "bafkzcibf6x7poaqtr2pqm6qki6sgetps74xutpclzrwbux5ow6rw4nsfu6tbf2zfnmnq"
 
@@ -173,7 +173,7 @@ func TestValidateFetchSourceURL(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			err := ValidateFetchSourceURL(tt.url, tt.pieceCid)
+			err := ValidatePullSourceURL(tt.url, tt.pieceCid)
 			if tt.wantErr {
 				require.Error(t, err)
 				if tt.errContains != "" {
@@ -187,7 +187,7 @@ func TestValidateFetchSourceURL(t *testing.T) {
 	}
 }
 
-func TestFetchRequest_Validate(t *testing.T) {
+func TestPullRequest_Validate(t *testing.T) {
 	// Valid PieceCIDv2 CIDs
 	const validCid = "bafkzcibf6x7poaqtr2pqm6qki6sgetps74xutpclzrwbux5ow6rw4nsfu6tbf2zfnmnq"
 	const validCid2 = "bafkzcibf6x7poaqtihg2pifeyzwfy3ndaumj3ds6c5ddiqewo2dzfzr7pqlery5dwyba"
@@ -196,16 +196,16 @@ func TestFetchRequest_Validate(t *testing.T) {
 
 	tests := []struct {
 		name        string
-		req         FetchRequest
+		req         PullRequest
 		wantErr     bool
 		errContains string
 	}{
 		{
 			name: "valid request with one piece",
-			req: FetchRequest{
+			req: PullRequest{
 				ExtraData: "0x1234",
 				DataSetId: &dataSetId,
-				Pieces: []FetchPieceRequest{
+				Pieces: []PullPieceRequest{
 					{PieceCid: validCid, SourceURL: validURL},
 				},
 			},
@@ -213,10 +213,10 @@ func TestFetchRequest_Validate(t *testing.T) {
 		},
 		{
 			name: "valid request with multiple pieces",
-			req: FetchRequest{
+			req: PullRequest{
 				ExtraData: "0x1234",
 				DataSetId: &dataSetId,
-				Pieces: []FetchPieceRequest{
+				Pieces: []PullPieceRequest{
 					{PieceCid: validCid, SourceURL: validURL},
 					{PieceCid: validCid2, SourceURL: "https://sp.example.com/piece/" + validCid2},
 				},
@@ -225,10 +225,10 @@ func TestFetchRequest_Validate(t *testing.T) {
 		},
 		{
 			name: "missing extraData",
-			req: FetchRequest{
+			req: PullRequest{
 				ExtraData: "",
 				DataSetId: &dataSetId,
-				Pieces: []FetchPieceRequest{
+				Pieces: []PullPieceRequest{
 					{PieceCid: validCid, SourceURL: validURL},
 				},
 			},
@@ -237,20 +237,20 @@ func TestFetchRequest_Validate(t *testing.T) {
 		},
 		{
 			name: "no pieces",
-			req: FetchRequest{
+			req: PullRequest{
 				ExtraData: "0x1234",
 				DataSetId: &dataSetId,
-				Pieces:    []FetchPieceRequest{},
+				Pieces:    []PullPieceRequest{},
 			},
 			wantErr:     true,
 			errContains: "at least one piece",
 		},
 		{
 			name: "piece missing pieceCid",
-			req: FetchRequest{
+			req: PullRequest{
 				ExtraData: "0x1234",
 				DataSetId: &dataSetId,
-				Pieces: []FetchPieceRequest{
+				Pieces: []PullPieceRequest{
 					{PieceCid: "", SourceURL: validURL},
 				},
 			},
@@ -259,10 +259,10 @@ func TestFetchRequest_Validate(t *testing.T) {
 		},
 		{
 			name: "piece missing sourceUrl",
-			req: FetchRequest{
+			req: PullRequest{
 				ExtraData: "0x1234",
 				DataSetId: &dataSetId,
-				Pieces: []FetchPieceRequest{
+				Pieces: []PullPieceRequest{
 					{PieceCid: validCid, SourceURL: ""},
 				},
 			},
@@ -271,10 +271,10 @@ func TestFetchRequest_Validate(t *testing.T) {
 		},
 		{
 			name: "invalid sourceUrl",
-			req: FetchRequest{
+			req: PullRequest{
 				ExtraData: "0x1234",
 				DataSetId: &dataSetId,
-				Pieces: []FetchPieceRequest{
+				Pieces: []PullPieceRequest{
 					{PieceCid: validCid, SourceURL: "http://localhost/piece/" + validCid},
 				},
 			},
@@ -299,68 +299,68 @@ func TestFetchRequest_Validate(t *testing.T) {
 	}
 }
 
-func TestFetchResponse_ComputeOverallStatus(t *testing.T) {
+func TestPullResponse_ComputeOverallStatus(t *testing.T) {
 	tests := []struct {
 		name           string
-		pieces         []FetchPieceStatus
-		expectedStatus FetchStatus
+		pieces         []PullPieceStatus
+		expectedStatus PullStatus
 	}{
 		{
 			name:           "empty pieces",
-			pieces:         []FetchPieceStatus{},
-			expectedStatus: FetchStatusPending,
+			pieces:         []PullPieceStatus{},
+			expectedStatus: PullStatusPending,
 		},
 		{
 			name: "all complete",
-			pieces: []FetchPieceStatus{
-				{PieceCid: "cid1", Status: FetchStatusComplete},
-				{PieceCid: "cid2", Status: FetchStatusComplete},
+			pieces: []PullPieceStatus{
+				{PieceCid: "cid1", Status: PullStatusComplete},
+				{PieceCid: "cid2", Status: PullStatusComplete},
 			},
-			expectedStatus: FetchStatusComplete,
+			expectedStatus: PullStatusComplete,
 		},
 		{
 			name: "all pending",
-			pieces: []FetchPieceStatus{
-				{PieceCid: "cid1", Status: FetchStatusPending},
-				{PieceCid: "cid2", Status: FetchStatusPending},
+			pieces: []PullPieceStatus{
+				{PieceCid: "cid1", Status: PullStatusPending},
+				{PieceCid: "cid2", Status: PullStatusPending},
 			},
-			expectedStatus: FetchStatusPending,
+			expectedStatus: PullStatusPending,
 		},
 		{
 			name: "mixed with inProgress",
-			pieces: []FetchPieceStatus{
-				{PieceCid: "cid1", Status: FetchStatusComplete},
-				{PieceCid: "cid2", Status: FetchStatusInProgress},
+			pieces: []PullPieceStatus{
+				{PieceCid: "cid1", Status: PullStatusComplete},
+				{PieceCid: "cid2", Status: PullStatusInProgress},
 			},
-			expectedStatus: FetchStatusInProgress,
+			expectedStatus: PullStatusInProgress,
 		},
 		{
 			name: "some complete some pending",
-			pieces: []FetchPieceStatus{
-				{PieceCid: "cid1", Status: FetchStatusComplete},
-				{PieceCid: "cid2", Status: FetchStatusPending},
+			pieces: []PullPieceStatus{
+				{PieceCid: "cid1", Status: PullStatusComplete},
+				{PieceCid: "cid2", Status: PullStatusPending},
 			},
-			expectedStatus: FetchStatusPending,
+			expectedStatus: PullStatusPending,
 		},
 		{
 			name: "single complete",
-			pieces: []FetchPieceStatus{
-				{PieceCid: "cid1", Status: FetchStatusComplete},
+			pieces: []PullPieceStatus{
+				{PieceCid: "cid1", Status: PullStatusComplete},
 			},
-			expectedStatus: FetchStatusComplete,
+			expectedStatus: PullStatusComplete,
 		},
 		{
 			name: "single inProgress",
-			pieces: []FetchPieceStatus{
-				{PieceCid: "cid1", Status: FetchStatusInProgress},
+			pieces: []PullPieceStatus{
+				{PieceCid: "cid1", Status: PullStatusInProgress},
 			},
-			expectedStatus: FetchStatusInProgress,
+			expectedStatus: PullStatusInProgress,
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			resp := &FetchResponse{Pieces: tt.pieces}
+			resp := &PullResponse{Pieces: tt.pieces}
 			resp.ComputeOverallStatus()
 			require.Equal(t, tt.expectedStatus, resp.Status)
 		})

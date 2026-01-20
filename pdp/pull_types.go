@@ -9,29 +9,29 @@ import (
 	"strings"
 )
 
-// fetchAllowInsecure relaxes security validations for development/testing environments.
-// Set CURIO_FETCH_ALLOW_INSECURE=1 to:
+// pullAllowInsecure relaxes security validations for development/testing environments.
+// Set CURIO_PULL_ALLOW_INSECURE=1 to:
 //   - Allow HTTP (not just HTTPS) for fetch source URLs
 //   - Allow localhost and private IP addresses
 //
 // WARNING: Never enable this in production!
-var fetchAllowInsecure = os.Getenv("CURIO_FETCH_ALLOW_INSECURE") == "1"
+var pullAllowInsecure = os.Getenv("CURIO_PULL_ALLOW_INSECURE") == "1"
 
-// FetchStatus represents the status of a fetch operation or piece
-type FetchStatus string
+// PullStatus represents the status of a fetch operation or piece
+type PullStatus string
 
 const (
-	FetchStatusPending    FetchStatus = "pending"
-	FetchStatusInProgress FetchStatus = "inProgress"
-	FetchStatusRetrying   FetchStatus = "retrying"
-	FetchStatusComplete   FetchStatus = "complete"
-	FetchStatusFailed     FetchStatus = "failed"
+	PullStatusPending    PullStatus = "pending"
+	PullStatusInProgress PullStatus = "inProgress"
+	PullStatusRetrying   PullStatus = "retrying"
+	PullStatusComplete   PullStatus = "complete"
+	PullStatusFailed     PullStatus = "failed"
 )
 
 // piecePathPattern matches URLs ending with /piece/{cid}
 var piecePathPattern = regexp.MustCompile(`/piece/([^/]+)$`)
 
-// ValidateFetchSourceURL validates that a source URL is safe and properly formatted
+// ValidatePullSourceURL validates that a source URL is safe and properly formatted
 // for fetching a piece from another SP.
 //
 // Validation rules:
@@ -39,14 +39,14 @@ var piecePathPattern = regexp.MustCompile(`/piece/([^/]+)$`)
 //   - Path must end with /piece/{pieceCid}
 //   - The pieceCid in the URL must match the expected pieceCid
 //   - Host must not be localhost, private IP, or link-local address
-func ValidateFetchSourceURL(sourceURL string, expectedPieceCid string) error {
+func ValidatePullSourceURL(sourceURL string, expectedPieceCid string) error {
 	parsed, err := url.Parse(sourceURL)
 	if err != nil {
 		return fmt.Errorf("invalid URL: %w", err)
 	}
 
 	// Must be HTTPS (or HTTP if explicitly allowed for development)
-	if parsed.Scheme != "https" && (!fetchAllowInsecure || parsed.Scheme != "http") {
+	if parsed.Scheme != "https" && (!pullAllowInsecure || parsed.Scheme != "http") {
 		return fmt.Errorf("URL must use HTTPS scheme, got %q", parsed.Scheme)
 	}
 
@@ -63,7 +63,7 @@ func ValidateFetchSourceURL(sourceURL string, expectedPieceCid string) error {
 	}
 
 	// Validate host is not a private/local address (skip in devnet mode)
-	if !fetchAllowInsecure {
+	if !pullAllowInsecure {
 		if err := validatePublicHost(parsed.Host); err != nil {
 			return err
 		}
@@ -125,27 +125,27 @@ func validatePublicIP(ip net.IP) error {
 	return nil
 }
 
-// FetchPieceRequest represents a single piece in a fetch request
-type FetchPieceRequest struct {
+// PullPieceRequest represents a single piece in a fetch request
+type PullPieceRequest struct {
 	PieceCid  string `json:"pieceCid"`
 	SourceURL string `json:"sourceUrl"`
 }
 
-// FetchRequest represents the incoming fetch request body
-type FetchRequest struct {
-	ExtraData    string              `json:"extraData"`
-	DataSetId    *uint64             `json:"dataSetId,omitempty"`    // nil or 0 = create new dataset
-	RecordKeeper *string             `json:"recordKeeper,omitempty"` // required when dataSetId is nil/0
-	Pieces       []FetchPieceRequest `json:"pieces"`
+// PullRequest represents the incoming fetch request body
+type PullRequest struct {
+	ExtraData    string             `json:"extraData"`
+	DataSetId    *uint64            `json:"dataSetId,omitempty"`    // nil or 0 = create new dataset
+	RecordKeeper *string            `json:"recordKeeper,omitempty"` // required when dataSetId is nil/0
+	Pieces       []PullPieceRequest `json:"pieces"`
 }
 
 // IsCreateNew returns true if this fetch will create a new dataset (dataSetId is nil or 0)
-func (r *FetchRequest) IsCreateNew() bool {
+func (r *PullRequest) IsCreateNew() bool {
 	return r.DataSetId == nil || *r.DataSetId == 0
 }
 
 // Validate performs validation on the entire fetch request
-func (r *FetchRequest) Validate() error {
+func (r *PullRequest) Validate() error {
 	if r.ExtraData == "" {
 		return fmt.Errorf("extraData is required")
 	}
@@ -169,7 +169,7 @@ func (r *FetchRequest) Validate() error {
 		if piece.SourceURL == "" {
 			return fmt.Errorf("piece[%d]: sourceUrl is required", i)
 		}
-		if err := ValidateFetchSourceURL(piece.SourceURL, piece.PieceCid); err != nil {
+		if err := ValidatePullSourceURL(piece.SourceURL, piece.PieceCid); err != nil {
 			return fmt.Errorf("piece[%d]: %w", i, err)
 		}
 	}
@@ -177,23 +177,23 @@ func (r *FetchRequest) Validate() error {
 	return nil
 }
 
-// FetchPieceStatus represents the status of a single piece
-type FetchPieceStatus struct {
-	PieceCid string      `json:"pieceCid"`
-	Status   FetchStatus `json:"status"`
+// PullPieceStatus represents the status of a single piece
+type PullPieceStatus struct {
+	PieceCid string     `json:"pieceCid"`
+	Status   PullStatus `json:"status"`
 }
 
-// FetchResponse represents the response from a fetch request
-type FetchResponse struct {
-	Status FetchStatus        `json:"status"`
-	Pieces []FetchPieceStatus `json:"pieces"`
+// PullResponse represents the response from a fetch request
+type PullResponse struct {
+	Status PullStatus        `json:"status"`
+	Pieces []PullPieceStatus `json:"pieces"`
 }
 
 // ComputeOverallStatus derives the overall status from individual piece statuses.
 // Priority: failed > retrying > inProgress > pending > complete
-func (r *FetchResponse) ComputeOverallStatus() {
+func (r *PullResponse) ComputeOverallStatus() {
 	if len(r.Pieces) == 0 {
-		r.Status = FetchStatusPending
+		r.Status = PullStatusPending
 		return
 	}
 
@@ -203,28 +203,28 @@ func (r *FetchResponse) ComputeOverallStatus() {
 	anyInProgress := false
 
 	for _, p := range r.Pieces {
-		if p.Status != FetchStatusComplete {
+		if p.Status != PullStatusComplete {
 			allComplete = false
 		}
 		switch p.Status {
-		case FetchStatusFailed:
+		case PullStatusFailed:
 			anyFailed = true
-		case FetchStatusRetrying:
+		case PullStatusRetrying:
 			anyRetrying = true
-		case FetchStatusInProgress:
+		case PullStatusInProgress:
 			anyInProgress = true
 		}
 	}
 
 	if allComplete {
-		r.Status = FetchStatusComplete
+		r.Status = PullStatusComplete
 	} else if anyFailed {
-		r.Status = FetchStatusFailed
+		r.Status = PullStatusFailed
 	} else if anyRetrying {
-		r.Status = FetchStatusRetrying
+		r.Status = PullStatusRetrying
 	} else if anyInProgress {
-		r.Status = FetchStatusInProgress
+		r.Status = PullStatusInProgress
 	} else {
-		r.Status = FetchStatusPending
+		r.Status = PullStatusPending
 	}
 }

@@ -26,14 +26,14 @@ import (
 	"github.com/filecoin-project/curio/pdp"
 )
 
-// FetchPiecePollInterval is how often to poll for new fetch items
-var FetchPiecePollInterval = time.Second
+// PullPiecePollInterval is how often to poll for new pull items
+var PullPiecePollInterval = time.Second
 
-// PDPFetchPieceTask downloads pieces from external SPs, verifies CommP,
+// PDPPullPieceTask downloads pieces from external SPs, verifies CommP,
 // and stores them in custore:// for StorePiece to pick up.
 //
 // Flow:
-//  1. Handler creates pdp_piece_fetch_items with source_url
+//  1. Handler creates pdp_piece_pull_items with source_url
 //  2. This task polls for items with task_id IS NULL AND failed = FALSE
 //  3. Task downloads piece, computes CommP, verifies it matches expected
 //  4. On success: stores in StashStore, creates parked_pieces entry with custore:// URL
@@ -41,7 +41,7 @@ var FetchPiecePollInterval = time.Second
 //
 // Future enhancement: implement verified piece retrieval per FRC-XXXX
 // for streaming verification with intermediate tree proofs.
-type PDPFetchPieceTask struct {
+type PDPPullPieceTask struct {
 	db      *harmonydb.DB
 	storage paths.StashStore
 
@@ -50,21 +50,21 @@ type PDPFetchPieceTask struct {
 	max int
 }
 
-// NewPDPFetchPieceTask creates a new PDPFetchPieceTask
-func NewPDPFetchPieceTask(ctx context.Context, db *harmonydb.DB, storage paths.StashStore, max int) *PDPFetchPieceTask {
-	t := &PDPFetchPieceTask{
+// NewPDPPullPieceTask creates a new PDPPullPieceTask
+func NewPDPPullPieceTask(ctx context.Context, db *harmonydb.DB, storage paths.StashStore, max int) *PDPPullPieceTask {
+	t := &PDPPullPieceTask{
 		db:      db,
 		storage: storage,
 		max:     max,
 	}
 
-	go t.pollFetchItems(ctx)
+	go t.pollPullItems(ctx)
 	return t
 }
 
-// pollFetchItems polls for fetch items that need processing
-func (t *PDPFetchPieceTask) pollFetchItems(ctx context.Context) {
-	ticker := time.NewTicker(FetchPiecePollInterval)
+// pollPullItems polls for pull items that need processing
+func (t *PDPPullPieceTask) pollPullItems(ctx context.Context) {
+	ticker := time.NewTicker(PullPiecePollInterval)
 	defer ticker.Stop()
 
 	for {
@@ -78,10 +78,10 @@ func (t *PDPFetchPieceTask) pollFetchItems(ctx context.Context) {
 		// Select items that:
 		// 1. Have no task assigned (task_id IS NULL)
 		// 2. Have not permanently failed
-		// 3. Do NOT already have a parked_pieces entry (fetch already completed)
+		// 3. Do NOT already have a parked_pieces entry (pull already completed)
 		err := t.db.Select(ctx, &items, `
 			SELECT fi.fetch_id, fi.piece_cid, fi.piece_raw_size, fi.source_url
-			FROM pdp_piece_fetch_items fi
+			FROM pdp_piece_pull_items fi
 			WHERE fi.task_id IS NULL AND fi.failed = FALSE
 			AND NOT EXISTS (
 				SELECT 1 FROM parked_pieces pp
@@ -91,7 +91,7 @@ func (t *PDPFetchPieceTask) pollFetchItems(ctx context.Context) {
 			)
 		`)
 		if err != nil {
-			log.Errorf("failed to query fetch items: %s", err)
+			log.Errorf("failed to query pull items: %s", err)
 			select {
 			case <-ctx.Done():
 				return
@@ -117,7 +117,7 @@ func (t *PDPFetchPieceTask) pollFetchItems(ctx context.Context) {
 				// Atomically assign task_id, with same checks as the SELECT query
 				// to prevent race with concurrent parked_pieces creation
 				n, err := tx.Exec(`
-					UPDATE pdp_piece_fetch_items fi
+					UPDATE pdp_piece_pull_items fi
 					SET task_id = $1
 					WHERE fi.fetch_id = $2 AND fi.piece_cid = $3
 					AND fi.task_id IS NULL AND fi.failed = FALSE
@@ -129,7 +129,7 @@ func (t *PDPFetchPieceTask) pollFetchItems(ctx context.Context) {
 					)
 				`, id, fetchID, pieceCid)
 				if err != nil {
-					return false, xerrors.Errorf("updating fetch item task_id: %w", err)
+					return false, xerrors.Errorf("updating pull item task_id: %w", err)
 				}
 
 				return n > 0, nil
@@ -145,22 +145,22 @@ func (t *PDPFetchPieceTask) pollFetchItems(ctx context.Context) {
 	}
 }
 
-// fetchItemData holds the data for a fetch item task
-type fetchItemData struct {
+// pullItemData holds the data for a pull item task
+type pullItemData struct {
 	FetchID      int64  `db:"fetch_id"`
 	PieceCid     string `db:"piece_cid"`
 	PieceRawSize int64  `db:"piece_raw_size"`
 	SourceURL    string `db:"source_url"`
 }
 
-func (t *PDPFetchPieceTask) Do(taskID harmonytask.TaskID, stillOwned func() bool) (done bool, err error) {
+func (t *PDPPullPieceTask) Do(taskID harmonytask.TaskID, stillOwned func() bool) (done bool, err error) {
 	ctx := context.Background()
 
 	// Fetch task data
-	var items []fetchItemData
+	var items []pullItemData
 	err = t.db.Select(ctx, &items, `
 		SELECT fetch_id, piece_cid, piece_raw_size, source_url
-		FROM pdp_piece_fetch_items
+		FROM pdp_piece_pull_items
 		WHERE task_id = $1
 	`, taskID)
 	if err != nil {
@@ -168,7 +168,7 @@ func (t *PDPFetchPieceTask) Do(taskID harmonytask.TaskID, stillOwned func() bool
 	}
 
 	if len(items) == 0 {
-		return false, xerrors.Errorf("no fetch item found for task_id: %d", taskID)
+		return false, xerrors.Errorf("no pull item found for task_id: %d", taskID)
 	}
 
 	item := items[0]
@@ -183,7 +183,7 @@ func (t *PDPFetchPieceTask) Do(taskID harmonytask.TaskID, stillOwned func() bool
 	stashID, err := t.downloadAndVerify(ctx, item.SourceURL, item.PieceRawSize, expectedCid)
 	if err != nil {
 		// Mark as failed and return error (task will retry or exhaust retries)
-		log.Errorw("fetch piece failed", "error", err, "pieceCid", item.PieceCid, "sourceUrl", item.SourceURL)
+		log.Errorw("pull piece failed", "error", err, "pieceCid", item.PieceCid, "sourceUrl", item.SourceURL)
 		return false, xerrors.Errorf("download and verify piece: %w", err)
 	}
 
@@ -224,14 +224,14 @@ func (t *PDPFetchPieceTask) Do(taskID harmonytask.TaskID, stillOwned func() bool
 			return false, xerrors.Errorf("insert parked_piece_refs: %w", err)
 		}
 
-		// Clear task_id from fetch item (task is done)
+		// Clear task_id from pull item (task is done)
 		_, err = tx.Exec(`
-			UPDATE pdp_piece_fetch_items
+			UPDATE pdp_piece_pull_items
 			SET task_id = NULL
 			WHERE fetch_id = $1 AND piece_cid = $2
 		`, item.FetchID, item.PieceCid)
 		if err != nil {
-			return false, xerrors.Errorf("clearing fetch item task_id: %w", err)
+			return false, xerrors.Errorf("clearing pull item task_id: %w", err)
 		}
 
 		return true, nil
@@ -242,24 +242,24 @@ func (t *PDPFetchPieceTask) Do(taskID harmonytask.TaskID, stillOwned func() bool
 		return false, xerrors.Errorf("creating parked piece: %w", err)
 	}
 
-	log.Infow("fetch piece complete", "pieceCid", item.PieceCid, "custoreUrl", custoreURL)
+	log.Infow("pull piece complete", "pieceCid", item.PieceCid, "custoreUrl", custoreURL)
 	return true, nil
 }
 
 // downloadAndVerify downloads a piece from sourceURL, computes CommP, and verifies it matches expected.
 // On success, returns the stash ID where the piece is stored.
-func (t *PDPFetchPieceTask) downloadAndVerify(ctx context.Context, sourceURL string, expectedSize int64, expectedCid cid.Cid) (uuid.UUID, error) {
+func (t *PDPPullPieceTask) downloadAndVerify(ctx context.Context, sourceURL string, expectedSize int64, expectedCid cid.Cid) (uuid.UUID, error) {
 	// Validate URL - HTTPS required for security (HTTP allowed only with env var for testing)
 	parsedURL, err := url.Parse(sourceURL)
 	if err != nil {
 		return uuid.UUID{}, xerrors.Errorf("invalid source URL: %w", err)
 	}
-	allowHTTP := os.Getenv("CURIO_FETCH_ALLOW_INSECURE") == "1"
+	allowHTTP := os.Getenv("CURIO_PULL_ALLOW_INSECURE") == "1"
 	if parsedURL.Scheme != "https" && (!allowHTTP || parsedURL.Scheme != "http") {
 		return uuid.UUID{}, xerrors.Errorf("source URL must use HTTPS scheme, got: %s", parsedURL.Scheme)
 	}
 
-	// 1 hour timeout for entire fetch operation
+	// 1 hour timeout for entire pull operation
 	ctx, cancel := context.WithTimeout(ctx, time.Hour)
 	defer cancel()
 
@@ -340,14 +340,14 @@ func (t *PDPFetchPieceTask) downloadAndVerify(ctx context.Context, sourceURL str
 	return stashID, nil
 }
 
-func (t *PDPFetchPieceTask) CanAccept(ids []harmonytask.TaskID, engine *harmonytask.TaskEngine) (*harmonytask.TaskID, error) {
+func (t *PDPPullPieceTask) CanAccept(ids []harmonytask.TaskID, engine *harmonytask.TaskEngine) (*harmonytask.TaskID, error) {
 	id := ids[0]
 	return &id, nil
 }
 
-func (t *PDPFetchPieceTask) TypeDetails() harmonytask.TaskTypeDetails {
+func (t *PDPPullPieceTask) TypeDetails() harmonytask.TaskTypeDetails {
 	return harmonytask.TaskTypeDetails{
-		Name: "PDPv0_FetchPiece",
+		Name: "PDPv0_PullPiece",
 		Max:  taskhelp.Max(t.max),
 		Cost: resources.Resources{
 			Cpu: 1,
@@ -362,9 +362,9 @@ func (t *PDPFetchPieceTask) TypeDetails() harmonytask.TaskTypeDetails {
 	}
 }
 
-func (t *PDPFetchPieceTask) Adder(taskFunc harmonytask.AddTaskFunc) {
+func (t *PDPPullPieceTask) Adder(taskFunc harmonytask.AddTaskFunc) {
 	t.TF.Set(taskFunc)
 }
 
-var _ harmonytask.TaskInterface = &PDPFetchPieceTask{}
-var _ = harmonytask.Reg(&PDPFetchPieceTask{})
+var _ harmonytask.TaskInterface = &PDPPullPieceTask{}
+var _ = harmonytask.Reg(&PDPPullPieceTask{})

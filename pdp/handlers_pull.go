@@ -37,8 +37,8 @@ func getPDPSenderAddress(ctx context.Context, db *harmonydb.DB) (common.Address,
 	return crypto.PubkeyToAddress(privateKey.PublicKey), nil
 }
 
-// FetchRecord represents a fetch request record from the database
-type FetchRecord struct {
+// PullRecord represents a pull request record from the database
+type PullRecord struct {
 	ID            int64
 	Service       string
 	ExtraDataHash []byte
@@ -63,8 +63,8 @@ type ParkedPieceEntry struct {
 	DataURL         string
 }
 
-// FetchPiece represents a piece stored in a fetch request (v1 CID + raw size for v2 reconstruction)
-type FetchPiece struct {
+// PullPiece represents a piece stored in a pull request (v1 CID + raw size for v2 reconstruction)
+type PullPiece struct {
 	CidV1      cid.Cid
 	RawSize    uint64
 	SourceURL  string // external SP URL to fetch from
@@ -72,36 +72,36 @@ type FetchPiece struct {
 	FailReason string // error message when failed
 }
 
-// FetchItemStatus represents the status of a fetch item
-type FetchItemStatus struct {
-	TaskID     *int64 // task_id from pdp_piece_fetch_items
+// PullItemStatus represents the status of a pull item
+type PullItemStatus struct {
+	TaskID     *int64 // task_id from pdp_piece_pull_items
 	TaskExists bool   // true if task_id exists in harmony_task
 	Retries    int    // retry count from harmony_task (0 if task doesn't exist)
 	Failed     bool   // true if piece permanently failed
 }
 
-// FetchStore abstracts database operations for the fetch handler
-type FetchStore interface {
-	// GetFetchByKey retrieves a fetch record by its idempotency key
-	GetFetchByKey(ctx context.Context, service string, hash []byte, dataSetId uint64, recordKeeper string) (*FetchRecord, error)
+// PullStore abstracts database operations for the fetch handler
+type PullStore interface {
+	// GetPullByKey retrieves a pull record by its idempotency key
+	GetPullByKey(ctx context.Context, service string, hash []byte, dataSetId uint64, recordKeeper string) (*PullRecord, error)
 
-	// CreateFetchWithPieces creates a fetch record and its associated piece items in a transaction
+	// CreatePullWithPieces creates a pull record and its associated piece items in a transaction
 	// Returns the created fetch ID
-	CreateFetchWithPieces(ctx context.Context, fetch *FetchRecord, pieces []FetchPiece) (int64, error)
+	CreatePullWithPieces(ctx context.Context, fetch *PullRecord, pieces []PullPiece) (int64, error)
 
 	// GetPieceStatuses retrieves the status of multiple pieces from parked_pieces (keyed by v1 CID string)
 	// This checks if pieces have been successfully stored (complete=true)
 	GetPieceStatuses(ctx context.Context, pieceCids []cid.Cid) (map[string]*PieceStatus, error)
 
-	// GetFetchItemStatuses retrieves the status of fetch items (keyed by v1 CID string)
+	// GetPullItemStatuses retrieves the status of pull items (keyed by v1 CID string)
 	// This checks the fetch task state (task_id, failed)
-	GetFetchItemStatuses(ctx context.Context, fetchID int64, pieceCids []cid.Cid) (map[string]*FetchItemStatus, error)
+	GetPullItemStatuses(ctx context.Context, pullID int64, pieceCids []cid.Cid) (map[string]*PullItemStatus, error)
 
-	// GetFetchPieces retrieves all pieces associated with a fetch record (includes failure info)
-	GetFetchPieces(ctx context.Context, fetchID int64) ([]FetchPiece, error)
+	// GetPullPieces retrieves all pieces associated with a pull record (includes failure info)
+	GetPullPieces(ctx context.Context, pullID int64) ([]PullPiece, error)
 
-	// MarkPieceFailed marks a piece as permanently failed in the fetch items table
-	MarkPieceFailed(ctx context.Context, fetchID int64, pieceCid string, reason string) error
+	// MarkPieceFailed marks a piece as permanently failed in the pull items table
+	MarkPieceFailed(ctx context.Context, pullID int64, pieceCid string, reason string) error
 
 	// CheckTaskExhaustedRetries checks if a task exhausted its retries by looking at harmony_task_history
 	// Returns true if the task failed permanently, along with the error message
@@ -186,23 +186,23 @@ func (v *EthCallValidator) ValidateAddPieces(ctx context.Context, params *AddPie
 	return nil
 }
 
-// FetchHandler handles piece fetch requests
-type FetchHandler struct {
+// PullHandler handles piece pull requests
+type PullHandler struct {
 	auth      Auth
-	store     FetchStore
+	store     PullStore
 	validator AddPiecesValidator
 }
 
-// NewFetchHandler creates a new FetchHandler
-func NewFetchHandler(auth Auth, store FetchStore, validator AddPiecesValidator) *FetchHandler {
-	return &FetchHandler{
+// NewPullHandler creates a new PullHandler
+func NewPullHandler(auth Auth, store PullStore, validator AddPiecesValidator) *PullHandler {
+	return &PullHandler{
 		auth:      auth,
 		store:     store,
 		validator: validator,
 	}
 }
 
-// HandleFetch handles POST /pdp/piece/fetch requests for SP-to-SP piece transfer.
+// HandlePull handles POST /pdp/piece/pull requests for SP-to-SP piece pull.
 //
 // # Overview
 //
@@ -248,14 +248,14 @@ func NewFetchHandler(auth Auth, store FetchStore, validator AddPiecesValidator) 
 //
 // The extraData used here does NOT need to match the extraData used in the subsequent
 // addPieces call to the contract. This allows for a two-phase flow where:
-//   - Phase 1 (this endpoint): Authorize and initiate piece fetching
+//   - Phase 1 (this endpoint): Authorize and initiate piece pulling
 //   - Phase 2 (contract call): Add pieces to the dataset with potentially different extraData
 //
 // # Workflow
 //
-//  1. Client calls POST /pdp/piece/fetch with piece CIDs and source URLs
+//  1. Client calls POST /pdp/piece/pull with piece CIDs and source URLs
 //  2. Server validates extraData via eth_call (ensures authorization)
-//  3. Server creates fetch tracking record and queues pieces for download
+//  3. Server creates pull tracking record and queues pieces for download
 //  4. Background task (StorePiece) downloads pieces from source URLs
 //  5. Client polls the same endpoint to check status (idempotent)
 //  6. Once all pieces are "complete", client calls the contract to add pieces to dataset
@@ -306,7 +306,7 @@ func NewFetchHandler(auth Auth, store FetchStore, validator AddPiecesValidator) 
 // Requests are idempotent based on (service, sha256(extraData), dataSetId, recordKeeper).
 // Calling with the same parameters returns the current status without creating new work.
 // This allows safe retries and status polling using the same request.
-func (h *FetchHandler) HandleFetch(w http.ResponseWriter, r *http.Request) {
+func (h *PullHandler) HandlePull(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
 		return
@@ -322,7 +322,7 @@ func (h *FetchHandler) HandleFetch(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Parse request body
-	var req FetchRequest
+	var req PullRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		http.Error(w, "Invalid request body: "+err.Error(), http.StatusBadRequest)
 		return
@@ -372,16 +372,16 @@ func (h *FetchHandler) HandleFetch(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// If we've seen this request before, return current status
-	existingFetch, err := h.store.GetFetchByKey(ctx, service, extraDataHash[:], dataSetId, recordKeeperStr)
+	existingPull, err := h.store.GetPullByKey(ctx, service, extraDataHash[:], dataSetId, recordKeeperStr)
 	if err != nil {
 		log.Errorw("failed to check fetch idempotency", "error", err)
 		http.Error(w, "Internal error", http.StatusInternalServerError)
 		return
 	}
 
-	if existingFetch != nil {
+	if existingPull != nil {
 		// Return existing status
-		h.respondWithStatus(ctx, w, existingFetch.ID)
+		h.respondWithStatus(ctx, w, existingPull.ID)
 		return
 	}
 
@@ -414,44 +414,44 @@ func (h *FetchHandler) HandleFetch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Build fetch pieces for database storage (v1 CID + raw size + source URL for task to pick up)
-	fetchPieces := make([]FetchPiece, len(pieceInfos))
+	// Build pull pieces for database storage (v1 CID + raw size + source URL for task to pick up)
+	pullPieces := make([]PullPiece, len(pieceInfos))
 	for i, info := range pieceInfos {
-		fetchPieces[i] = FetchPiece{
+		pullPieces[i] = PullPiece{
 			CidV1:     info.CidV1,
 			RawSize:   info.RawSize,
 			SourceURL: req.Pieces[i].SourceURL,
 		}
 	}
 
-	// Create fetch record
-	fetchRecord := &FetchRecord{
+	// Create pull record
+	pullRecord := &PullRecord{
 		Service:       service,
 		ExtraDataHash: extraDataHash[:],
 		DataSetId:     dataSetId,
 		RecordKeeper:  recordKeeperStr,
 	}
 
-	fetchID, err := h.store.CreateFetchWithPieces(ctx, fetchRecord, fetchPieces)
+	pullID, err := h.store.CreatePullWithPieces(ctx, pullRecord, pullPieces)
 	if err != nil {
-		log.Errorw("failed to create fetch record", "error", err)
+		log.Errorw("failed to create pull record", "error", err)
 		http.Error(w, "Internal error", http.StatusInternalServerError)
 		return
 	}
 
-	// PDPFetchPieceTask will pick up items from pdp_piece_fetch_items,
+	// PDPPullPieceTask will pick up items from pdp_piece_pull_items,
 	// download pieces, verify CommP, and create parked_pieces entries.
 
 	// Return status
-	h.respondWithStatus(ctx, w, fetchID)
+	h.respondWithStatus(ctx, w, pullID)
 }
 
 // respondWithStatus queries piece statuses and returns a JSON response
-func (h *FetchHandler) respondWithStatus(ctx context.Context, w http.ResponseWriter, fetchID int64) {
+func (h *PullHandler) respondWithStatus(ctx context.Context, w http.ResponseWriter, pullID int64) {
 	// Get pieces for this fetch
-	pieces, err := h.store.GetFetchPieces(ctx, fetchID)
+	pieces, err := h.store.GetPullPieces(ctx, pullID)
 	if err != nil {
-		log.Errorw("failed to get fetch pieces", "error", err)
+		log.Errorw("failed to get pull pieces", "error", err)
 		http.Error(w, "Internal error", http.StatusInternalServerError)
 		return
 	}
@@ -470,23 +470,23 @@ func (h *FetchHandler) respondWithStatus(ctx context.Context, w http.ResponseWri
 		return
 	}
 
-	// Get fetch item statuses (keyed by v1 CID string)
-	fetchItemStatuses, err := h.store.GetFetchItemStatuses(ctx, fetchID, cidV1s)
+	// Get pull item statuses (keyed by v1 CID string)
+	fetchItemStatuses, err := h.store.GetPullItemStatuses(ctx, pullID, cidV1s)
 	if err != nil {
-		log.Errorw("failed to get fetch item statuses", "error", err)
+		log.Errorw("failed to get pull item statuses", "error", err)
 		http.Error(w, "Internal error", http.StatusInternalServerError)
 		return
 	}
 
 	// Build response with v2 CIDs for API
-	resp := &FetchResponse{
-		Pieces: make([]FetchPieceStatus, len(pieces)),
+	resp := &PullResponse{
+		Pieces: make([]PullPieceStatus, len(pieces)),
 	}
 
 	for i, piece := range pieces {
-		// Determine status based on fetch item and parked piece state
+		// Determine status based on pull item and parked piece state
 		cidV1Str := piece.CidV1.String()
-		status := h.determinePieceStatus(ctx, fetchID, piece, fetchItemStatuses[cidV1Str], pieceStatuses[cidV1Str])
+		status := h.determinePieceStatus(ctx, pullID, piece, fetchItemStatuses[cidV1Str], pieceStatuses[cidV1Str])
 
 		// Reconstruct v2 CID for API response
 		cidV2, err := commcid.PieceCidV2FromV1(piece.CidV1, piece.RawSize)
@@ -496,7 +496,7 @@ func (h *FetchHandler) respondWithStatus(ctx context.Context, w http.ResponseWri
 			return
 		}
 
-		resp.Pieces[i] = FetchPieceStatus{
+		resp.Pieces[i] = PullPieceStatus{
 			PieceCid: cidV2.String(),
 			Status:   status,
 		}
@@ -510,66 +510,66 @@ func (h *FetchHandler) respondWithStatus(ctx context.Context, w http.ResponseWri
 	}
 }
 
-// determinePieceStatus determines the status of a piece based on fetch item and parked piece state.
+// determinePieceStatus determines the status of a piece based on pull item and parked piece state.
 //
 // Status priority:
-// 1. Check fetch item failed flag: if true, return failed
-// 2. Check fetch item task_id: if not null, the fetch task is running
+// 1. Check pull item failed flag: if true, return failed
+// 2. Check pull item task_id: if not null, the fetch task is running
 // 3. Check parked_pieces complete: if true, return complete
 // 4. Check parked_pieces task_id: if not null, StorePiece is running
 // 5. Otherwise return pending (waiting for fetch task to pick up)
-func (h *FetchHandler) determinePieceStatus(ctx context.Context, fetchID int64, piece FetchPiece, fis *FetchItemStatus, ps *PieceStatus) FetchStatus {
+func (h *PullHandler) determinePieceStatus(ctx context.Context, pullID int64, piece PullPiece, fis *PullItemStatus, ps *PieceStatus) PullStatus {
 	cidV1Str := piece.CidV1.String()
 
-	// Already marked failed in fetch_items (from FetchPiece struct)
+	// Already marked failed in fetch_items (from PullPiece struct)
 	if piece.Failed {
-		return FetchStatusFailed
+		return PullStatusFailed
 	}
 
-	// Check fetch item status (PDPFetchPieceTask)
+	// Check pull item status (PDPPullPieceTask)
 	if fis != nil {
 		if fis.Failed {
-			return FetchStatusFailed
+			return PullStatusFailed
 		}
 
-		// Fetch task is assigned
+		// Pull task is assigned
 		if fis.TaskID != nil {
 			if fis.TaskExists {
 				// Task is alive
 				if fis.Retries > 0 {
-					return FetchStatusRetrying
+					return PullStatusRetrying
 				}
-				return FetchStatusInProgress
+				return PullStatusInProgress
 			}
 
 			// Task was deleted (orphaned), check if it failed permanently
 			exhausted, reason, err := h.store.CheckTaskExhaustedRetries(ctx, *fis.TaskID)
 			if err != nil {
 				log.Errorw("failed to check task history", "error", err, "taskId", *fis.TaskID)
-				return FetchStatusPending
+				return PullStatusPending
 			}
 
 			if exhausted {
 				// Mark as failed in our tracking table
-				if err := h.store.MarkPieceFailed(ctx, fetchID, cidV1Str, reason); err != nil {
+				if err := h.store.MarkPieceFailed(ctx, pullID, cidV1Str, reason); err != nil {
 					log.Errorw("failed to mark piece as failed", "error", err, "pieceCid", cidV1Str)
 				}
-				return FetchStatusFailed
+				return PullStatusFailed
 			}
 
 			// Task deleted but not due to exhausted retries, mark as failed
-			if err := h.store.MarkPieceFailed(ctx, fetchID, cidV1Str, "fetch task orphaned without failure record"); err != nil {
+			if err := h.store.MarkPieceFailed(ctx, pullID, cidV1Str, "fetch task orphaned without failure record"); err != nil {
 				log.Errorw("failed to mark piece as failed", "error", err, "pieceCid", cidV1Str)
 			}
-			return FetchStatusFailed
+			return PullStatusFailed
 		}
 	}
 
-	// Fetch task completed successfully, check parked_pieces status
+	// Pull task completed successfully, check parked_pieces status
 	if ps != nil {
 		// Complete
 		if ps.Complete {
-			return FetchStatusComplete
+			return PullStatusComplete
 		}
 
 		// StorePiece task is assigned
@@ -577,52 +577,52 @@ func (h *FetchHandler) determinePieceStatus(ctx context.Context, fetchID int64, 
 			if ps.TaskExists {
 				// Task is alive
 				if ps.Retries > 0 {
-					return FetchStatusRetrying
+					return PullStatusRetrying
 				}
-				return FetchStatusInProgress
+				return PullStatusInProgress
 			}
 
 			// StorePiece task was deleted, check if it failed permanently
 			exhausted, reason, err := h.store.CheckTaskExhaustedRetries(ctx, *ps.TaskID)
 			if err != nil {
 				log.Errorw("failed to check task history", "error", err, "taskId", *ps.TaskID)
-				return FetchStatusPending
+				return PullStatusPending
 			}
 
 			if exhausted {
 				// Mark as failed
-				if err := h.store.MarkPieceFailed(ctx, fetchID, cidV1Str, "StorePiece: "+reason); err != nil {
+				if err := h.store.MarkPieceFailed(ctx, pullID, cidV1Str, "StorePiece: "+reason); err != nil {
 					log.Errorw("failed to mark piece as failed", "error", err, "pieceCid", cidV1Str)
 				}
-				return FetchStatusFailed
+				return PullStatusFailed
 			}
 
 			// StorePiece task orphaned, mark as failed
-			if err := h.store.MarkPieceFailed(ctx, fetchID, cidV1Str, "StorePiece task orphaned without failure record"); err != nil {
+			if err := h.store.MarkPieceFailed(ctx, pullID, cidV1Str, "StorePiece task orphaned without failure record"); err != nil {
 				log.Errorw("failed to mark piece as failed", "error", err, "pieceCid", cidV1Str)
 			}
-			return FetchStatusFailed
+			return PullStatusFailed
 		}
 
 		// parked_pieces exists but task_id is NULL and not complete, waiting for StorePiece to pick up
-		return FetchStatusInProgress
+		return PullStatusInProgress
 	}
 
 	// No parked_pieces yet, waiting for fetch task to pick up
-	return FetchStatusPending
+	return PullStatusPending
 }
 
-// dbFetchStore implements FetchStore using harmonydb
-type dbFetchStore struct {
+// dbPullStore implements PullStore using harmonydb
+type dbPullStore struct {
 	db *harmonydb.DB
 }
 
-// NewDBFetchStore creates a FetchStore backed by harmonydb
-func NewDBFetchStore(db *harmonydb.DB) FetchStore {
-	return &dbFetchStore{db: db}
+// NewDBPullStore creates a PullStore backed by harmonydb
+func NewDBPullStore(db *harmonydb.DB) PullStore {
+	return &dbPullStore{db: db}
 }
 
-func (s *dbFetchStore) GetFetchByKey(ctx context.Context, service string, hash []byte, dataSetId uint64, recordKeeper string) (*FetchRecord, error) {
+func (s *dbPullStore) GetPullByKey(ctx context.Context, service string, hash []byte, dataSetId uint64, recordKeeper string) (*PullRecord, error) {
 	var records []struct {
 		ID            int64  `db:"id"`
 		Service       string `db:"service"`
@@ -633,7 +633,7 @@ func (s *dbFetchStore) GetFetchByKey(ctx context.Context, service string, hash [
 
 	err := s.db.Select(ctx, &records, `
 		SELECT id, service, extra_data_hash, data_set_id, record_keeper
-		FROM pdp_piece_fetches
+		FROM pdp_piece_pulls
 		WHERE service = $1 AND extra_data_hash = $2 AND data_set_id = $3 AND record_keeper = $4
 	`, service, hash, dataSetId, recordKeeper)
 	if err != nil {
@@ -644,7 +644,7 @@ func (s *dbFetchStore) GetFetchByKey(ctx context.Context, service string, hash [
 		return nil, nil
 	}
 
-	return &FetchRecord{
+	return &PullRecord{
 		ID:            records[0].ID,
 		Service:       records[0].Service,
 		ExtraDataHash: records[0].ExtraDataHash,
@@ -653,16 +653,16 @@ func (s *dbFetchStore) GetFetchByKey(ctx context.Context, service string, hash [
 	}, nil
 }
 
-func (s *dbFetchStore) CreateFetchWithPieces(ctx context.Context, fetch *FetchRecord, pieces []FetchPiece) (int64, error) {
-	var fetchID int64
+func (s *dbPullStore) CreatePullWithPieces(ctx context.Context, fetch *PullRecord, pieces []PullPiece) (int64, error) {
+	var pullID int64
 
 	_, err := s.db.BeginTransaction(ctx, func(tx *harmonydb.Tx) (bool, error) {
-		// Insert fetch record and get the auto-generated ID
+		// Insert pull record and get the auto-generated ID
 		err := tx.QueryRow(`
-			INSERT INTO pdp_piece_fetches (service, extra_data_hash, data_set_id, record_keeper)
+			INSERT INTO pdp_piece_pulls (service, extra_data_hash, data_set_id, record_keeper)
 			VALUES ($1, $2, $3, $4)
 			RETURNING id
-		`, fetch.Service, fetch.ExtraDataHash, fetch.DataSetId, fetch.RecordKeeper).Scan(&fetchID)
+		`, fetch.Service, fetch.ExtraDataHash, fetch.DataSetId, fetch.RecordKeeper).Scan(&pullID)
 		if err != nil {
 			return false, fmt.Errorf("insert fetch: %w", err)
 		}
@@ -670,21 +670,21 @@ func (s *dbFetchStore) CreateFetchWithPieces(ctx context.Context, fetch *FetchRe
 		// Insert piece items with raw size and source_url for task to pick up
 		for _, piece := range pieces {
 			_, err := tx.Exec(`
-				INSERT INTO pdp_piece_fetch_items (fetch_id, piece_cid, piece_raw_size, source_url)
+				INSERT INTO pdp_piece_pull_items (fetch_id, piece_cid, piece_raw_size, source_url)
 				VALUES ($1, $2, $3, $4)
-			`, fetchID, piece.CidV1.String(), piece.RawSize, piece.SourceURL)
+			`, pullID, piece.CidV1.String(), piece.RawSize, piece.SourceURL)
 			if err != nil {
-				return false, fmt.Errorf("insert fetch item: %w", err)
+				return false, fmt.Errorf("insert pull item: %w", err)
 			}
 		}
 
 		return true, nil
 	}, harmonydb.OptionRetry())
 
-	return fetchID, err
+	return pullID, err
 }
 
-func (s *dbFetchStore) GetPieceStatuses(ctx context.Context, pieceCids []cid.Cid) (map[string]*PieceStatus, error) {
+func (s *dbPullStore) GetPieceStatuses(ctx context.Context, pieceCids []cid.Cid) (map[string]*PieceStatus, error) {
 	if len(pieceCids) == 0 {
 		return make(map[string]*PieceStatus), nil
 	}
@@ -730,9 +730,9 @@ func (s *dbFetchStore) GetPieceStatuses(ctx context.Context, pieceCids []cid.Cid
 	return result, nil
 }
 
-func (s *dbFetchStore) GetFetchItemStatuses(ctx context.Context, fetchID int64, pieceCids []cid.Cid) (map[string]*FetchItemStatus, error) {
+func (s *dbPullStore) GetPullItemStatuses(ctx context.Context, pullID int64, pieceCids []cid.Cid) (map[string]*PullItemStatus, error) {
 	if len(pieceCids) == 0 {
-		return make(map[string]*FetchItemStatus), nil
+		return make(map[string]*PullItemStatus), nil
 	}
 
 	// Build array of CID strings for batch query
@@ -754,17 +754,17 @@ func (s *dbFetchStore) GetFetchItemStatuses(ctx context.Context, fetchID int64, 
 		SELECT fi.piece_cid, fi.task_id, fi.failed,
 		       (ht.id IS NOT NULL) as task_exists,
 		       COALESCE(ht.retries, 0) as retries
-		FROM pdp_piece_fetch_items fi
+		FROM pdp_piece_pull_items fi
 		LEFT JOIN harmony_task ht ON fi.task_id = ht.id
 		WHERE fi.fetch_id = $1 AND fi.piece_cid = ANY($2)
-	`, fetchID, cidStrs)
+	`, pullID, cidStrs)
 	if err != nil {
-		return nil, fmt.Errorf("query fetch item statuses: %w", err)
+		return nil, fmt.Errorf("query pull item statuses: %w", err)
 	}
 
-	result := make(map[string]*FetchItemStatus)
+	result := make(map[string]*PullItemStatus)
 	for _, item := range items {
-		result[item.PieceCid] = &FetchItemStatus{
+		result[item.PieceCid] = &PullItemStatus{
 			TaskID:     item.TaskID,
 			TaskExists: item.TaskExists,
 			Retries:    item.Retries,
@@ -775,7 +775,7 @@ func (s *dbFetchStore) GetFetchItemStatuses(ctx context.Context, fetchID int64, 
 	return result, nil
 }
 
-func (s *dbFetchStore) GetFetchPieces(ctx context.Context, fetchID int64) ([]FetchPiece, error) {
+func (s *dbPullStore) GetPullPieces(ctx context.Context, pullID int64) ([]PullPiece, error) {
 	var items []struct {
 		PieceCid     string  `db:"piece_cid"`
 		PieceRawSize uint64  `db:"piece_raw_size"`
@@ -786,13 +786,13 @@ func (s *dbFetchStore) GetFetchPieces(ctx context.Context, fetchID int64) ([]Fet
 
 	err := s.db.Select(ctx, &items, `
 		SELECT piece_cid, piece_raw_size, source_url, failed, fail_reason
-		FROM pdp_piece_fetch_items WHERE fetch_id = $1
-	`, fetchID)
+		FROM pdp_piece_pull_items WHERE fetch_id = $1
+	`, pullID)
 	if err != nil {
-		return nil, fmt.Errorf("query fetch items: %w", err)
+		return nil, fmt.Errorf("query pull items: %w", err)
 	}
 
-	result := make([]FetchPiece, len(items))
+	result := make([]PullPiece, len(items))
 	for i, item := range items {
 		c, err := cid.Parse(item.PieceCid)
 		if err != nil {
@@ -802,7 +802,7 @@ func (s *dbFetchStore) GetFetchPieces(ctx context.Context, fetchID int64) ([]Fet
 		if item.FailReason != nil {
 			failReason = *item.FailReason
 		}
-		result[i] = FetchPiece{
+		result[i] = PullPiece{
 			CidV1:      c,
 			RawSize:    item.PieceRawSize,
 			SourceURL:  item.SourceURL,
@@ -814,19 +814,19 @@ func (s *dbFetchStore) GetFetchPieces(ctx context.Context, fetchID int64) ([]Fet
 	return result, nil
 }
 
-func (s *dbFetchStore) MarkPieceFailed(ctx context.Context, fetchID int64, pieceCid string, reason string) error {
+func (s *dbPullStore) MarkPieceFailed(ctx context.Context, pullID int64, pieceCid string, reason string) error {
 	_, err := s.db.Exec(ctx, `
-		UPDATE pdp_piece_fetch_items
+		UPDATE pdp_piece_pull_items
 		SET failed = TRUE, fail_reason = $3
 		WHERE fetch_id = $1 AND piece_cid = $2
-	`, fetchID, pieceCid, reason)
+	`, pullID, pieceCid, reason)
 	if err != nil {
 		return fmt.Errorf("mark piece failed: %w", err)
 	}
 	return nil
 }
 
-func (s *dbFetchStore) CheckTaskExhaustedRetries(ctx context.Context, taskID int64) (bool, string, error) {
+func (s *dbPullStore) CheckTaskExhaustedRetries(ctx context.Context, taskID int64) (bool, string, error) {
 	// Look up the last history entry for this task to check if it failed
 	var history []struct {
 		Result bool    `db:"result"` // true = success, false = failure
