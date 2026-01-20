@@ -11,7 +11,7 @@ import (
 
 // pullAllowInsecure relaxes security validations for development/testing environments.
 // Set CURIO_PULL_ALLOW_INSECURE=1 to:
-//   - Allow HTTP (not just HTTPS) for fetch source URLs
+//   - Allow HTTP (not just HTTPS) for pull source URLs
 //   - Allow localhost and private IP addresses
 //
 // WARNING: Never enable this in production!
