@@ -12,6 +12,16 @@ env:
   GO_VERSION: "1.24.7"
 
 jobs:
+  test-wdpost-done-on-db-failure:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+      - name: Run WdPost done on DB failure test
+        run: go test -v -run TestWdPost ./lib/bugtests/
+
   ci-lint:
     runs-on: [self-hosted, docker]
     steps:
