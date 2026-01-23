@@ -12,6 +12,16 @@ env:
   GO_VERSION: "1.24.7"
 
 jobs:
+  test-sql-in-bug:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+      - name: Run SQL IN bug test
+        run: go test -v -run TestSQLIn ./deps/config/
+
   ci-lint:
     runs-on: [self-hosted, docker]
     steps:
