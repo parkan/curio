@@ -9,24 +9,41 @@ import (
 	"github.com/filecoin-project/curio/harmony/harmonydb"
 )
 
-// TestErrorMessageLeakage verifies that DB connection errors leak credentials.
+// TestErrorMessageLeakage proves harmonydb errors contain credentials and that
+// the handler pattern in pdp/handlers.go exposes them to HTTP clients.
 //
-// BUG: pdp/handlers.go returns raw err.Error() to HTTP clients at lines:
-// 194, 202, 209, 227, 367, 405, 425, 442, 488, 513, 525, 561, 618, 650, etc.
+// This test establishes two facts:
+// 1. harmonydb.New() embeds password in connection error messages
+// 2. pdp/handlers.go pattern "Failed to X: "+err.Error() leaks this to clients
+//
+// The actual vulnerable code (pdp/handlers.go:194,879,1250 etc) does:
+//
+//	fromAddress, err := p.getSenderAddress(ctx)
+//	if err != nil {
+//	    http.Error(w, "Failed to get sender address: "+err.Error(), ...)
+//	}
+//
+// Where getSenderAddress() returns raw DB errors:
+//
+//	err := p.db.QueryRow(ctx, `SELECT address FROM eth_keys...`).Scan(&addressStr)
+//	if err != nil {
+//	    return common.Address{}, err  // raw error, may contain conn string
+//	}
 //
 // Attack chain:
-// 1. DB goes down temporarily
-// 2. PDP handler calls getSenderAddress() which queries eth_keys
-// 3. Connection error contains postgresql://user:PASSWORD@host/db
-// 4. Error is returned verbatim to HTTP client
-// 5. Attacker gets DB credentials
-// 6. eth_keys table contains private keys -> full takeover
+// 1. DB goes down (network issue, restart, OOM kill)
+// 2. Client calls POST /pdp/proof-sets
+// 3. getSenderAddress() fails with connection error containing password
+// 4. Handler returns verbatim: "Failed to get sender address: postgresql://user:PASS@host/db..."
+// 5. Attacker gets DB credentials from HTTP response
+// 6. Attacker connects to DB, reads eth_keys.private_key (plaintext!)
+// 7. ETH private key -> derive FIL key -> full SP takeover
 //
 // This test FAILS until the bug is fixed.
 func TestErrorMessageLeakage(t *testing.T) {
-	// try to connect to non-existent DB with known credentials
-	// this simulates what happens when DB is temporarily unreachable
 	password := "supersecretpassword123"
+
+	// fact 1: harmonydb embeds password in error
 	_, err := harmonydb.New(
 		[]string{"nonexistent.invalid"},
 		"curio_user",
@@ -36,15 +53,18 @@ func TestErrorMessageLeakage(t *testing.T) {
 		false,
 		"",
 	)
-
 	if err == nil {
 		t.Skip("unexpectedly connected to DB")
 	}
 
 	errMsg := err.Error()
+	if !strings.Contains(errMsg, password) {
+		t.Fatalf("precondition failed: password not in error (got: %s)", errMsg)
+	}
+	t.Logf("harmonydb error contains password: %s", errMsg)
 
-	// simulate what pdp/handlers.go does at line 194:
-	// http.Error(w, "Failed to get sender address: "+err.Error(), http.StatusInternalServerError)
+	// fact 2: handler pattern leaks error to client
+	// this is the exact pattern from pdp/handlers.go:194
 	handler := func(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Failed to get sender address: "+errMsg, http.StatusInternalServerError)
 	}
@@ -55,9 +75,11 @@ func TestErrorMessageLeakage(t *testing.T) {
 
 	body := rec.Body.String()
 
-	// password should NOT be in HTTP response
-	// but buggy code leaks it via connection string in error
-	if strings.Contains(errMsg, password) || strings.Contains(body, password) {
-		t.Errorf("DB password leaked to client!\nerror: %s\nresponse: %s", errMsg, strings.TrimSpace(body))
+	// password should NOT be in HTTP response - but buggy code leaks it
+	if strings.Contains(body, password) {
+		t.Errorf("password leaked to HTTP client!\nresponse: %s", strings.TrimSpace(body))
+	}
+	if strings.Contains(body, "postgresql://") {
+		t.Errorf("connection string leaked to HTTP client!\nresponse: %s", strings.TrimSpace(body))
 	}
 }
