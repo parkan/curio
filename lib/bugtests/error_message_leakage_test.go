@@ -1,34 +1,19 @@
 package bugtests
 
 import (
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/filecoin-project/curio/harmony/harmonydb"
 )
 
 // TestErrorMessageLeakage proves harmonydb errors contain credentials and that
 // the handler pattern in pdp/handlers.go exposes them to HTTP clients.
-//
-// This test establishes two facts:
-// 1. harmonydb.New() embeds password in connection error messages
-// 2. pdp/handlers.go pattern "Failed to X: "+err.Error() leaks this to clients
-//
-// The actual vulnerable code (pdp/handlers.go:194,879,1250 etc) does:
-//
-//	fromAddress, err := p.getSenderAddress(ctx)
-//	if err != nil {
-//	    http.Error(w, "Failed to get sender address: "+err.Error(), ...)
-//	}
-//
-// Where getSenderAddress() returns raw DB errors:
-//
-//	err := p.db.QueryRow(ctx, `SELECT address FROM eth_keys...`).Scan(&addressStr)
-//	if err != nil {
-//	    return common.Address{}, err  // raw error, may contain conn string
-//	}
 //
 // Attack chain:
 // 1. DB goes down (network issue, restart, OOM kill)
@@ -81,5 +66,78 @@ func TestErrorMessageLeakage(t *testing.T) {
 	}
 	if strings.Contains(body, "postgresql://") {
 		t.Errorf("connection string leaked to HTTP client!\nresponse: %s", strings.TrimSpace(body))
+	}
+}
+
+// TestErrorMessageLeakageLive makes real HTTP requests to a running curio instance.
+//
+// Set CURIO_TEST_ENDPOINT to the base URL (e.g., http://localhost:12300)
+// and optionally CURIO_TEST_AUTH for bearer token.
+//
+// Run during DB outage or with DB killed to observe leaked credentials.
+//
+// Usage:
+//
+//	CURIO_TEST_ENDPOINT=http://localhost:12300 go test -v -run TestErrorMessageLeakageLive ./lib/bugtests/
+func TestErrorMessageLeakageLive(t *testing.T) {
+	endpoint := os.Getenv("CURIO_TEST_ENDPOINT")
+	if endpoint == "" {
+		t.Skip("set CURIO_TEST_ENDPOINT to run live test")
+	}
+
+	client := &http.Client{Timeout: 5 * time.Second}
+
+	// endpoints that trigger DB queries (from pdp/handlers.go)
+	endpoints := []struct {
+		method string
+		path   string
+	}{
+		{"POST", "/pdp/proof-sets"},
+		{"GET", "/pdp/proof-sets/1"},
+		{"GET", "/pdp/proof-sets/created/0x1234"},
+	}
+
+	// patterns that should NEVER appear in HTTP responses
+	sensitivePatterns := []string{
+		"postgresql://",
+		"postgres://",
+		"password=",
+		":5432/",
+		"@localhost:",
+		"@127.0.0.1:",
+		"connection refused",
+		"unable to connect to db",
+		"failed to connect to",
+	}
+
+	for _, ep := range endpoints {
+		t.Run(ep.method+" "+ep.path, func(t *testing.T) {
+			req, err := http.NewRequest(ep.method, endpoint+ep.path, nil)
+			if err != nil {
+				t.Fatalf("failed to create request: %v", err)
+			}
+
+			if auth := os.Getenv("CURIO_TEST_AUTH"); auth != "" {
+				req.Header.Set("Authorization", "Bearer "+auth)
+			}
+
+			resp, err := client.Do(req)
+			if err != nil {
+				t.Logf("request failed (expected if endpoint down): %v", err)
+				return
+			}
+			defer resp.Body.Close()
+
+			body, _ := io.ReadAll(resp.Body)
+			bodyStr := string(body)
+
+			// check for sensitive info leakage
+			for _, pattern := range sensitivePatterns {
+				if strings.Contains(strings.ToLower(bodyStr), strings.ToLower(pattern)) {
+					t.Errorf("sensitive pattern %q found in response!\nstatus: %d\nbody: %s",
+						pattern, resp.StatusCode, bodyStr)
+				}
+			}
+		})
 	}
 }
